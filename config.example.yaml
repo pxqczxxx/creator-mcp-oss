@@ -1,0 +1,28 @@
+# Copy to config.yaml and customize paths/accounts for your local studio.
+# config.yaml is gitignored so local paths and account notes stay private.
+
+default_account: main
+browser_channel: msedge  # msedge / chrome / chromium
+default_timeout_ms: 30000
+upload_timeout_ms: 600000
+
+# Optional: override runtime directories (env vars CREATOR_MCP_* also work)
+# project_root: /path/to/creator-mcp
+# studio_root: /path/to/your-video-studio
+# playwright_browsers_path: /path/to/playwright/browsers
+
+accounts:
+  main:
+    name: main
+    display_name: "Main Channel"
+    cdp_port: 9322
+    profile_dir: "./profiles/main"
+    browser_channel: msedge
+    notes: "Primary creator studio account"
+  secondary:
+    name: secondary
+    display_name: "Secondary Channel"
+    cdp_port: 9323
+    profile_dir: "./profiles/secondary"
+    browser_channel: msedge
+    notes: "Optional secondary creator account"
