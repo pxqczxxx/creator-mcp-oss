@@ -30,9 +30,9 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/pxqczxxx/creator-mcp"
-Repository = "https://github.com/pxqczxxx/creator-mcp"
-Issues = "https://github.com/pxqczxxx/creator-mcp/issues"
+Homepage = "https://github.com/pxqczxxx/creator-mcp-oss"
+Repository = "https://github.com/pxqczxxx/creator-mcp-oss"
+Issues = "https://github.com/pxqczxxx/creator-mcp-oss/issues"
 
 [project.scripts]
 creator-mcp = "creator_mcp.server:main"

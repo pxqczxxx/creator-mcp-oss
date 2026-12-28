@@ -2,7 +2,7 @@
 
 **Multi-Platform Chinese Creator Studio MCP Server (Bilibili · Douyin · Xiaohongshu · WeChat Channels) with Concurrent CDP Upload & Review-First Safety Gates**
 
-[![CI](https://github.com/pxqczxxx/creator-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/pxqczxxx/creator-mcp/actions/workflows/ci.yml)
+[![CI](https://github.com/pxqczxxx/creator-mcp-oss/actions/workflows/ci.yml/badge.svg)](https://github.com/pxqczxxx/creator-mcp-oss/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/Python-3.12%2B-161b22?style=flat-square&logo=python&logoColor=ff7b72)
 ![License: MIT](https://img.shields.io/badge/License-MIT-161b22?style=flat-square)
 ![MCP Tools](https://img.shields.io/badge/MCP_Tools-19-161b22?style=flat-square&logoColor=79c0ff)
