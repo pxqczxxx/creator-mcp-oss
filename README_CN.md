@@ -18,7 +18,11 @@
   - 默认停在最终「发布/投稿」按钮前并截屏，只有同时显式传入 `mode="publish"` **且** `confirm_publish=True` 才允许执行最终发布；
   - 默认 `upload_cover=False`（避免封面裁切弹窗阻塞），四平台 `asyncio.gather` 并发开四标签页后台上传同时填表。
 - **原生 CDP 绕过 50 MB 大视频限制**：直接调用 `DOM.setFileInputFiles`，支持百 MB 至 GB 级视频无感注入上传。
-- **零反爬 / 零验证码绕过**：遇到登录过期、扫码页或滑块验证时截屏并返回 `auth_required` / `captcha_required`，交由人工在可视化浏览器完成。
+- **零反爬 / 零验证码绕过与账号防风控三重护栏**：
+  - 遇到登录过期、扫码页或滑块验证时截屏并返回 `auth_required` / `captcha_required`，交由人工在可视化浏览器完成；
+  - **小红书严格限定创作者后台作用域**：禁用前台 `www.xiaohongshu.com/explore/` 跳转与自动发评/回复（`post_comment` / `reply_comment` 直接返回 `disabled_for_safety`，零浏览器调用）；
+  - **拉数冷却锁（60 分钟）+ 每日上限（1 次/天）+ SQLite 缓存优先**：`fetch_creator_analytics` 命中冷却或每日上限时不触碰浏览器，直接返回本地缓存（`source="sqlite_cache"`），仅显式传 `force_refresh=True` 时实时刷新；
+  - **小红书 `>= 12` 小时发片间隔预警**：距上次非 `dry_run` 发片/填表不足 12 小时自动触发 `publish_interval` 告警（`xhs_min_publish_interval_hours=12.0`）。
 - **内置平台规则校验与实战适配**：
   - **B 站**：标题 `<= 80` 字、标签 `<= 10` 个、分区映射、章节时间轴、Cookie API + Playwright DOM 降级；
   - **抖音**：标题 `<= 30` 字、话题 `<= 5` 个且强制尾随空格、进度条章节、保护新版 `mention-wrapper` 编辑器不被误清；
@@ -89,6 +93,8 @@ safety_model:
   default_mode: review（默认停在最终发布按钮前并截图复核）
   publish_gate: 必须同时显式传入 mode="publish" 且 confirm_publish=true
   anti_bot_policy: 零反爬与零验证码绕过；遇到登录/验证码返回状态与截图交由人工处理
+  xhs_account_safety: 仅限 creator.xiaohongshu.com；禁用 /explore/ 跳转与自动发评（disabled_for_safety）；12h 发片间隔预警
+  analytics_rate_guard: 60 分钟冷却 + 1 次/天上限 + SQLite 缓存优先（显式 force_refresh=true 可强制刷新）
   state_isolation: profiles/、data/creator.db、config.yaml 均已 gitignore
 suitable_when:
   - 需要通过 MCP 统一控制 B 站、抖音、小红书、视频号上传大视频并填表

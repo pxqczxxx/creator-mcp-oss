@@ -8,8 +8,10 @@ Enforces studio iron rules:
 5. Default ``mode="review"`` safety pause before Publish; ``mode="draft"`` clicks ``暂存离开``;
    only clicks ``发布`` when ``mode="publish"`` AND ``confirm_publish=True``.
 6. Passive login/CAPTCHA detection without ever attempting bypasses.
-7. Creator analytics via live XHR interception with DOM scraping fallback, plus comment
-   listing, replying, posting, and top-comment pinning.
+7. Creator analytics via live XHR interception with DOM scraping fallback.
+   Strictly scoped to Creator Center (``creator.xiaohongshu.com``) publish-fill and
+   low-frequency analytics ONLY — zero ``www.xiaohongshu.com/explore/`` navigation;
+   frontend commenting and replying are disabled for account safety.
 """
 
 from __future__ import annotations
@@ -50,13 +52,13 @@ XHS_PUBLISH_IMAGE_URL = f"{XHS_CREATOR_BASE}/publish/publish?from=menu&target=im
 XHS_NOTE_MANAGER_URL = f"{XHS_CREATOR_BASE}/new/note-manager"
 XHS_DATA_ANALYSIS_URL = f"{XHS_CREATOR_BASE}/statistics/data-analysis"
 XHS_COMMENT_MANAGER_URL = f"{XHS_CREATOR_BASE}/creator/comment"
+# Passive metadata URL template for AnalyticsRecord.url ONLY — NEVER navigate browser here.
 XHS_EXPLORE_NOTE_URL = "https://www.xiaohongshu.com/explore/{note_id}"
 
 XHS_API_ANALYZE_LIST = "/api/galaxy/creator/datacenter/note/analyze/list"
 XHS_API_NOTE_POSTED = "/api/galaxy/creator/note/user/posted"
 XHS_API_COMMENT_MARKERS: tuple[str, ...] = (
     "/api/galaxy/creator/comment",
-    "/api/sns/web/v2/comment/page",
     "/comment/list",
     "/comment/page",
 )
@@ -2166,7 +2168,7 @@ class XiaohongshuAdapter(BasePlatformAdapter):
         return records
 
     # ------------------------------------------------------------------
-    # Comments & Top-Comment Pinning
+    # Comments (Creator Center read-only; frontend write actions disabled for safety)
     # ------------------------------------------------------------------
 
     async def list_comments(
@@ -2175,7 +2177,7 @@ class XiaohongshuAdapter(BasePlatformAdapter):
         account: str = "main",
         limit: int = 20,
     ) -> list[CommentItem]:
-        """List comments for a Xiaohongshu note via Creator Comment Manager or note detail page."""
+        """List comments strictly from Creator Center Comment Manager (zero /explore/ navigation)."""
         note_id = video_id.strip()
         page = await self.browser_manager.get_or_open_page(
             account=account,
@@ -2211,7 +2213,7 @@ class XiaohongshuAdapter(BasePlatformAdapter):
                 pass
 
         try:
-            # 1. Try Creator Comment Management page first
+            # Strictly read from Creator Center Comment Manager; NEVER fall back to /explore/
             try:
                 await page.goto(
                     XHS_COMMENT_MANAGER_URL,
@@ -2227,27 +2229,7 @@ class XiaohongshuAdapter(BasePlatformAdapter):
 
             comments = self._collect_comments_from_payloads(captured_payloads, video_id=note_id, limit=limit)
 
-            # 2. Fallback to note detail page /explore/{note_id} when note_id provided
-            if not comments and note_id:
-                try:
-                    await page.goto(
-                        XHS_EXPLORE_NOTE_URL.format(note_id=note_id),
-                        wait_until="domcontentloaded",
-                        timeout=self.config.default_timeout_ms,
-                    )
-                    await self._safe_wait(page, 2000)
-                    if pending_tasks:
-                        await asyncio.gather(*list(pending_tasks), return_exceptions=True)
-                except Exception as exc:
-                    self.logger.debug("Open explore page for comments warning: %s", exc)
-
-                comments = self._collect_comments_from_payloads(
-                    captured_payloads,
-                    video_id=note_id,
-                    limit=limit,
-                )
-
-            # 3. DOM scraping fallback
+            # Creator Center DOM scraping fallback (never navigates away from creator.xiaohongshu.com)
             if not comments:
                 comments = await self._scrape_comments_dom(page, video_id=note_id, limit=limit)
 
@@ -2421,203 +2403,21 @@ class XiaohongshuAdapter(BasePlatformAdapter):
         pin: bool = False,
         account: str = "main",
     ) -> dict[str, Any]:
-        """Post a comment under a Xiaohongshu note and optionally pin it to top (置顶)."""
+        """Disabled for Xiaohongshu account safety (zero browser calls or /explore/ navigation)."""
+        _ = (text, pin)
         note_id = video_id.strip()
-        comment_text = text.strip()
-        if not note_id or not comment_text:
-            return {
-                "ok": False,
-                "platform": self.platform,
-                "account": account,
-                "video_id": note_id,
-                "pinned": False,
-                "message": "video_id 与评论内容均不能为空。",
-            }
-
-        note_url = XHS_EXPLORE_NOTE_URL.format(note_id=note_id)
-        page = await self.browser_manager.get_or_open_page(
-            account=account,
-            url_substring="xiaohongshu.com",
-            open_url=note_url,
-        )
-        await self._safe_wait(page, 1500)
-
-        gate = await self._check_gate(page)
-        if gate.get("status") != "ok":
-            shot = await self._try_screenshot(page, f"xhs_comment_gate_{note_id}")
-            return {
-                "ok": False,
-                "status": gate["status"],
-                "platform": self.platform,
-                "account": account,
-                "video_id": note_id,
-                "pinned": False,
-                "screenshot_path": shot,
-                "message": gate["reason"],
-            }
-
-        # Activate comment composer
-        await safe_click(
-            page,
-            (
-                "div.input-box div.content-edit span",
-                "div.input-box div.content-edit",
-                "p.content-input",
-            ),
-            timeout_ms=3000,
-        )
-        await self._safe_wait(page, 300)
-
-        input_sel = await safe_fill_text(
-            page,
-            (
-                "div.input-box div.content-edit p.content-input",
-                "p.content-input",
-                "textarea[placeholder*='评论']",
-                "textarea.comment-input",
-                "[contenteditable='true']",
-            ),
-            comment_text,
-            clear=False,
-            timeout_ms=4000,
-        )
-        if not input_sel:
-            shot = await self._try_screenshot(page, f"xhs_comment_no_input_{note_id}")
-            return {
-                "ok": False,
-                "platform": self.platform,
-                "account": account,
-                "video_id": note_id,
-                "pinned": False,
-                "screenshot_path": shot,
-                "message": "未找到小红书评论输入框，该笔记可能不可访问或评论区未加载。",
-            }
-
-        await self._safe_wait(page, 300)
-        submit_sel = await safe_click(
-            page,
-            (
-                "div.engage-bar div.bottom button.submit",
-                "button.submit",
-                "button:has-text('发送')",
-                "button:has-text('发布')",
-            ),
-            timeout_ms=4000,
-        )
-        if not submit_sel:
-            shot = await self._try_screenshot(page, f"xhs_comment_no_submit_{note_id}")
-            return {
-                "ok": False,
-                "platform": self.platform,
-                "account": account,
-                "video_id": note_id,
-                "pinned": False,
-                "screenshot_path": shot,
-                "message": "已填入评论内容，但未找到提交按钮。",
-            }
-
-        await self._safe_wait(page, 1500)
-        pinned = False
-        if pin:
-            pinned = await self._pin_comment_by_text(page, comment_text, account=account)
-
-        shot = await self._try_screenshot(page, f"xhs_comment_{note_id}")
         return {
-            "ok": True,
+            "ok": False,
             "platform": self.platform,
             "account": account,
             "video_id": note_id,
-            "text": comment_text,
-            "pinned": pinned,
-            "screenshot_path": shot,
+            "pinned": False,
+            "status": "disabled_for_safety",
             "message": (
-                f"小红书评论发送成功{'并已置顶' if pinned else ('（置顶按钮未命中，请核对截图）' if pin else '')}。"
+                "为保护小红书账号防风控，已禁用小红书前台发评与 /explore/ 自动跳转。"
+                "小红书 MCP 仅用于创作者后台发片填表与低频拉数；发评与置顶请在手机端手动完成。"
             ),
         }
-
-    async def _pin_comment_by_text(self, page: Any, comment_text: str, *, account: str) -> bool:
-        """Pin a posted comment on the note page or via Creator Comment Manager."""
-        snippet = comment_text[:24]
-
-        async def _try_pin_on_current_page() -> bool:
-            try:
-                item = page.locator(".comment-item, [class*='comment-item']").filter(has_text=snippet).first
-                if await item.is_visible(timeout=2000):
-                    # Try direct pin trigger inside comment item
-                    direct_pin = item.locator("button:has-text('置顶'), span:has-text('置顶'), text=置顶").first
-                    try:
-                        if await direct_pin.is_visible(timeout=600):
-                            await direct_pin.click(timeout=2000)
-                            await self._safe_wait(page, 400)
-                            await safe_click(
-                                page,
-                                ("button:has-text('确定')", "button:has-text('确认置顶')", "button:has-text('置顶')"),
-                                timeout_ms=1500,
-                            )
-                            return True
-                    except Exception:
-                        pass
-
-                    # Open '...' / more menu inside comment item then click '置顶'
-                    more_btn = item.locator(".more, [class*='more'], [aria-label*='更多']").first
-                    try:
-                        if await more_btn.is_visible(timeout=600):
-                            await more_btn.click(timeout=2000)
-                            await self._safe_wait(page, 300)
-                    except Exception:
-                        pass
-            except Exception:
-                pass
-
-            pin_sel = await safe_click(
-                page,
-                (
-                    "button:has-text('置顶评论')",
-                    "button:has-text('置顶')",
-                    "li:has-text('置顶')",
-                    "text=置顶",
-                ),
-                timeout_ms=1500,
-            )
-            if pin_sel:
-                await self._safe_wait(page, 400)
-                await safe_click(
-                    page,
-                    ("div.d-modal button:has-text('确定')", "button:has-text('确定')"),
-                    timeout_ms=1500,
-                )
-                return True
-            return False
-
-        if await _try_pin_on_current_page():
-            return True
-
-        # Fallback: Creator Center comment management page
-        try:
-            creator_page = await self.browser_manager.get_or_open_page(
-                account=account,
-                url_substring="creator.xiaohongshu.com/creator/comment",
-                open_url=XHS_COMMENT_MANAGER_URL,
-            )
-            await self._safe_wait(creator_page, 1800)
-            row = creator_page.locator("tr, .comment-item, [class*='comment-row']").filter(
-                has_text=snippet
-            ).first
-            if await row.is_visible(timeout=2500):
-                pin_btn = row.locator("button:has-text('置顶'), span:has-text('置顶'), text=置顶").first
-                if await pin_btn.is_visible(timeout=1000):
-                    await pin_btn.click(timeout=2000)
-                    await self._safe_wait(creator_page, 400)
-                    await safe_click(
-                        creator_page,
-                        ("div.d-modal button:has-text('确定')", "button:has-text('确定')"),
-                        timeout_ms=1500,
-                    )
-                    return True
-        except Exception as exc:
-            self.logger.debug("Creator comment manager pin fallback failed: %s", exc)
-
-        return False
 
     async def reply_comment(
         self,
@@ -2626,156 +2426,21 @@ class XiaohongshuAdapter(BasePlatformAdapter):
         text: str,
         account: str = "main",
     ) -> dict[str, Any]:
-        """Reply to a specific audience comment by comment_id."""
+        """Disabled for Xiaohongshu account safety (zero browser calls or /explore/ navigation)."""
+        _ = text
         note_id = video_id.strip()
         target_comment_id = comment_id.strip()
-        reply_text = text.strip()
-        if not target_comment_id or not reply_text:
-            return {
-                "ok": False,
-                "platform": self.platform,
-                "account": account,
-                "video_id": note_id,
-                "comment_id": target_comment_id,
-                "message": "comment_id 与回复内容均不能为空。",
-            }
-
-        target_url = (
-            XHS_EXPLORE_NOTE_URL.format(note_id=note_id) if note_id else XHS_COMMENT_MANAGER_URL
-        )
-        page = await self.browser_manager.get_or_open_page(
-            account=account,
-            url_substring="xiaohongshu.com",
-            open_url=target_url,
-        )
-        await self._safe_wait(page, 1500)
-
-        gate = await self._check_gate(page)
-        if gate.get("status") != "ok":
-            shot = await self._try_screenshot(page, f"xhs_reply_gate_{target_comment_id}")
-            return {
-                "ok": False,
-                "status": gate["status"],
-                "platform": self.platform,
-                "account": account,
-                "video_id": note_id,
-                "comment_id": target_comment_id,
-                "screenshot_path": shot,
-                "message": gate["reason"],
-            }
-
-        # Locate comment node and its reply button via combined single-wait locators
-        reply_clicked = False
-        item_hit = await find_first_locator(
-            page,
-            (
-                f"#comment-{target_comment_id}",
-                f"[data-comment-id='{target_comment_id}']",
-                f"[id*='{target_comment_id}']",
-            ),
-            timeout_ms=3000,
-            state="visible",
-        )
-        if item_hit is not None:
-            btn_hit = await find_first_locator(
-                item_hit[0],
-                (
-                    ".right .interactions .reply",
-                    ".action-reply",
-                    "button:has-text('回复')",
-                    "span:has-text('回复')",
-                    "text=回复",
-                ),
-                timeout_ms=1500,
-                state="visible",
-            )
-            if btn_hit is not None:
-                try:
-                    await btn_hit[0].click(timeout=2000)
-                    reply_clicked = True
-                except Exception:
-                    pass
-
-        if not reply_clicked:
-            # Generic creator comment manager reply button fallback
-            reply_sel = await safe_click(
-                page,
-                (".action-reply", "button:has-text('回复')", ".right .interactions .reply"),
-                timeout_ms=2500,
-            )
-            reply_clicked = reply_sel is not None
-
-        if not reply_clicked:
-            shot = await self._try_screenshot(page, f"xhs_reply_not_found_{target_comment_id}")
-            return {
-                "ok": False,
-                "platform": self.platform,
-                "account": account,
-                "video_id": note_id,
-                "comment_id": target_comment_id,
-                "screenshot_path": shot,
-                "message": f"未定位到目标评论 {target_comment_id} 的回复按钮。",
-            }
-
-        await self._safe_wait(page, 400)
-        input_sel = await safe_fill_text(
-            page,
-            (
-                "div.input-box div.content-edit p.content-input",
-                "textarea.comment-input",
-                "textarea[placeholder*='回复']",
-                "p.content-input",
-                "[contenteditable='true']",
-            ),
-            reply_text,
-            clear=False,
-            timeout_ms=4000,
-        )
-        if not input_sel:
-            shot = await self._try_screenshot(page, f"xhs_reply_no_input_{target_comment_id}")
-            return {
-                "ok": False,
-                "platform": self.platform,
-                "account": account,
-                "video_id": note_id,
-                "comment_id": target_comment_id,
-                "screenshot_path": shot,
-                "message": "已点击回复但未找到回复输入框。",
-            }
-
-        submit_sel = await safe_click(
-            page,
-            (
-                "div.engage-bar div.bottom button.submit",
-                "button.submit",
-                "button:has-text('发送')",
-                "button:has-text('回复')",
-            ),
-            timeout_ms=4000,
-        )
-        await self._safe_wait(page, 1200)
-        shot = await self._try_screenshot(page, f"xhs_reply_{target_comment_id}")
-        if not submit_sel:
-            return {
-                "ok": False,
-                "platform": self.platform,
-                "account": account,
-                "video_id": note_id,
-                "comment_id": target_comment_id,
-                "screenshot_path": shot,
-                "message": "已填写回复内容，但未找到发送按钮。",
-            }
-
         return {
-            "ok": True,
+            "ok": False,
             "platform": self.platform,
             "account": account,
             "video_id": note_id,
             "comment_id": target_comment_id,
-            "text": reply_text,
-            "screenshot_path": shot,
-            "message": f"已回复小红书评论 {target_comment_id}。",
+            "status": "disabled_for_safety",
+            "message": (
+                "为保护小红书账号防风控，已禁用小红书前台回复与 /explore/ 自动跳转。"
+                "小红书 MCP 仅用于创作者后台发片填表与低频拉数；评论回复请在手机端或创作者后台人工完成。"
+            ),
         }
-
 
 __all__ = ["XiaohongshuAdapter"]

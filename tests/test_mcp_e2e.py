@@ -94,6 +94,8 @@ async def test_mcp_stdio_e2e_synthetic_handshake_and_tools(d_tmp_dir: Path) -> N
                 if tool.name == "publish_video":
                     assert props["upload_cover"]["default"] is False
                     assert "wait_for_upload_complete" in props
+                if tool.name == "fetch_creator_analytics":
+                    assert props["force_refresh"]["default"] is False
 
             acc_data = _parse_tool_json(await session.call_tool("manage_accounts", {"action": "list"}))
             ports_by_name = {a["name"]: a["cdp_port"] for a in acc_data["accounts"]}
@@ -193,3 +195,32 @@ async def test_mcp_stdio_e2e_synthetic_handshake_and_tools(d_tmp_dir: Path) -> N
             )
             assert hotspot_data["status"] == "ok"
             assert hotspot_data["covered_episodes_count"] >= 1
+
+            # Xiaohongshu frontend commenting strictly disabled_for_safety over live MCP
+            xhs_cmt_res = _parse_tool_json(
+                await session.call_tool(
+                    "post_and_pin_comment",
+                    {
+                        "platform": "xiaohongshu",
+                        "video_id": "67a1b2c3d4e5f6a7b8c9d0e1",
+                        "text": "有用的扣 1",
+                        "pin": True,
+                    },
+                )
+            )
+            assert xhs_cmt_res["result"]["ok"] is False
+            assert xhs_cmt_res["result"]["status"] == "disabled_for_safety"
+
+            xhs_rep_res = _parse_tool_json(
+                await session.call_tool(
+                    "reply_comment",
+                    {
+                        "platform": "xiaohongshu",
+                        "video_id": "67a1b2c3d4e5f6a7b8c9d0e1",
+                        "comment_id": "cmt_1",
+                        "text": "谢谢支持",
+                    },
+                )
+            )
+            assert xhs_rep_res["result"]["ok"] is False
+            assert xhs_rep_res["result"]["status"] == "disabled_for_safety"

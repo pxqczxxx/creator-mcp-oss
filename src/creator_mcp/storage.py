@@ -6,7 +6,7 @@ import json
 import sqlite3
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +30,33 @@ def _now_iso() -> str:
 
 def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _parse_local_datetime(value: str | datetime | None) -> datetime | None:
+    """Parse stored SQLite/ISO timestamps into naive local datetime for safe arithmetic."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        if value.tzinfo is not None:
+            return value.astimezone().replace(tzinfo=None)
+        return value
+    raw = str(value).strip()
+    if not raw:
+        return None
+    normalized = raw.replace("Z", "+00:00")
+    try:
+        dt = datetime.fromisoformat(normalized)
+        if dt.tzinfo is not None:
+            return dt.astimezone().replace(tzinfo=None)
+        return dt
+    except ValueError:
+        pass
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y/%m/%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(raw, fmt)
+        except ValueError:
+            continue
+    return None
 
 
 def _record_key(video_id: str, title: str) -> str:
@@ -133,6 +160,19 @@ class CreatorStorage:
 
                 CREATE INDEX IF NOT EXISTS idx_analytics_lookup
                     ON analytics_snapshots(platform, account, video_id, title, id DESC);
+
+                CREATE TABLE IF NOT EXISTS analytics_fetch_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    platform TEXT NOT NULL,
+                    account TEXT NOT NULL,
+                    fetched_at TEXT NOT NULL,
+                    local_date TEXT NOT NULL,
+                    record_count INTEGER NOT NULL DEFAULT 0,
+                    forced INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_analytics_fetch_log_lookup
+                    ON analytics_fetch_log(platform, account, local_date, id DESC);
 
                 CREATE TABLE IF NOT EXISTS hotspot_cache (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -295,6 +335,44 @@ class CreatorStorage:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def get_last_publish_time(
+        self,
+        platform: PlatformName,
+        account: str = "main",
+        *,
+        now: datetime | str | None = None,
+    ) -> dict[str, Any] | None:
+        """Return latest non-dry-run publish/review attempt metadata and elapsed hours."""
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT created_at, episode_id, title, status
+                FROM publish_logs
+                WHERE platform = ? AND account = ?
+                  AND dry_run = 0
+                  AND status IN ('ready_for_review', 'draft_saved', 'published')
+                ORDER BY created_at DESC, id DESC
+                LIMIT 1
+                """,
+                (platform, account),
+            ).fetchone()
+        if row is None:
+            return None
+        now_dt = _parse_local_datetime(now) or datetime.now()
+        created_dt = _parse_local_datetime(row["created_at"])
+        hours_ago = (
+            round(max(0.0, (now_dt - created_dt).total_seconds() / 3600.0), 2)
+            if created_dt is not None
+            else 0.0
+        )
+        return {
+            "created_at": str(row["created_at"]),
+            "episode_id": row["episode_id"],
+            "title": row["title"],
+            "status": str(row["status"]),
+            "hours_ago": hours_ago,
+        }
+
     # ------------------------------------------------------------------
     # Analytics snapshots & deltas
     # ------------------------------------------------------------------
@@ -425,6 +503,182 @@ class CreatorStorage:
         """Return the latest snapshot for each unique video under an account."""
         rows_with_deltas = self.get_analytics_with_deltas(account=account, platform=platform)
         return [item["record"] for item in rows_with_deltas]
+
+    def get_latest_analytics_records(
+        self,
+        platform: PlatformName,
+        account: str = "main",
+        limit: int = 30,
+    ) -> list[AnalyticsRecord]:
+        """Return latest cached AnalyticsRecord per unique video for (platform, account)."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM analytics_snapshots
+                WHERE platform = ? AND account = ?
+                ORDER BY id DESC
+                """,
+                (platform, account),
+            ).fetchall()
+
+        latest: list[AnalyticsRecord] = []
+        seen_keys: set[str] = set()
+        for row in rows:
+            key = _record_key(row["video_id"], row["title"])
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            latest.append(self._row_to_analytics(row))
+            if limit > 0 and len(latest) >= limit:
+                break
+        return latest
+
+    def record_analytics_fetch(
+        self,
+        platform: PlatformName,
+        account: str,
+        record_count: int,
+        *,
+        forced: bool = False,
+        fetched_at: str | datetime | None = None,
+    ) -> int:
+        """Record a live analytics fetch execution for cooldown & daily-limit enforcement."""
+        dt = _parse_local_datetime(fetched_at) or datetime.now()
+        stamp = dt.strftime("%Y-%m-%d %H:%M:%S")
+        local_date = dt.strftime("%Y-%m-%d")
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO analytics_fetch_log
+                    (platform, account, fetched_at, local_date, record_count, forced)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (platform, account, stamp, local_date, int(record_count), 1 if forced else 0),
+            )
+            return int(cur.lastrowid or 0)
+
+    def get_analytics_fetch_guard(
+        self,
+        platform: PlatformName,
+        account: str = "main",
+        *,
+        cooldown_minutes: int = 60,
+        daily_limit: int = 1,
+        now: datetime | str | None = None,
+    ) -> dict[str, Any]:
+        """Evaluate cooldown + daily-limit guard using BOTH analytics_fetch_log and analytics_snapshots."""
+        now_dt = _parse_local_datetime(now) or datetime.now()
+        today_str = now_dt.strftime("%Y-%m-%d")
+
+        with self._connect() as conn:
+            latest_log_row = conn.execute(
+                """
+                SELECT fetched_at FROM analytics_fetch_log
+                WHERE platform = ? AND account = ?
+                ORDER BY fetched_at DESC, id DESC
+                LIMIT 1
+                """,
+                (platform, account),
+            ).fetchone()
+            today_log_rows = conn.execute(
+                """
+                SELECT fetched_at FROM analytics_fetch_log
+                WHERE platform = ? AND account = ? AND local_date = ?
+                ORDER BY fetched_at DESC, id DESC
+                """,
+                (platform, account, today_str),
+            ).fetchall()
+
+            latest_snap_row = conn.execute(
+                """
+                SELECT fetched_at FROM analytics_snapshots
+                WHERE platform = ? AND account = ?
+                ORDER BY fetched_at DESC, id DESC
+                LIMIT 1
+                """,
+                (platform, account),
+            ).fetchone()
+            today_snap_rows = conn.execute(
+                """
+                SELECT DISTINCT fetched_at FROM analytics_snapshots
+                WHERE platform = ? AND account = ? AND substr(fetched_at, 1, 10) = ?
+                ORDER BY fetched_at DESC
+                """,
+                (platform, account, today_str),
+            ).fetchall()
+
+        today_log_dts = [
+            dt for r in today_log_rows if (dt := _parse_local_datetime(r["fetched_at"])) is not None
+        ]
+        # Count legacy/unlogged snapshot batches from today without double-counting logged runs.
+        unlogged_snap_batches: list[datetime] = []
+        for row in today_snap_rows:
+            snap_dt = _parse_local_datetime(row["fetched_at"])
+            if snap_dt is None:
+                continue
+            if any(abs((snap_dt - log_dt).total_seconds()) <= 60.0 for log_dt in today_log_dts):
+                continue
+            if any(abs((snap_dt - prev_dt).total_seconds()) <= 60.0 for prev_dt in unlogged_snap_batches):
+                continue
+            unlogged_snap_batches.append(snap_dt)
+
+        fetches_today = len(today_log_rows) + len(unlogged_snap_batches)
+
+        candidates = [
+            dt
+            for dt in (
+                _parse_local_datetime(latest_log_row["fetched_at"]) if latest_log_row else None,
+                _parse_local_datetime(latest_snap_row["fetched_at"]) if latest_snap_row else None,
+            )
+            if dt is not None
+        ]
+        last_fetched_dt = max(candidates) if candidates else None
+        last_fetched_str = last_fetched_dt.strftime("%Y-%m-%d %H:%M:%S") if last_fetched_dt else None
+
+        if last_fetched_dt is not None and cooldown_minutes > 0:
+            elapsed_seconds = (now_dt - last_fetched_dt).total_seconds()
+            cooldown_seconds = cooldown_minutes * 60.0
+            if elapsed_seconds < cooldown_seconds:
+                remaining_minutes = round(max(0.0, (cooldown_seconds - elapsed_seconds) / 60.0), 1)
+                next_allowed = (last_fetched_dt + timedelta(minutes=cooldown_minutes)).strftime(
+                    "%Y-%m-%d %H:%M:%S"
+                )
+                return {
+                    "allowed": False,
+                    "reason": "cooldown_active",
+                    "last_fetched_at": last_fetched_str,
+                    "fetches_today": fetches_today,
+                    "cooldown_minutes": cooldown_minutes,
+                    "daily_limit": daily_limit,
+                    "cooldown_remaining_minutes": remaining_minutes,
+                    "next_allowed_at": next_allowed,
+                }
+
+        if daily_limit > 0 and fetches_today >= daily_limit:
+            next_day = (now_dt.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)).strftime(
+                "%Y-%m-%d %H:%M:%S"
+            )
+            return {
+                "allowed": False,
+                "reason": "daily_limit_reached",
+                "last_fetched_at": last_fetched_str,
+                "fetches_today": fetches_today,
+                "cooldown_minutes": cooldown_minutes,
+                "daily_limit": daily_limit,
+                "cooldown_remaining_minutes": 0.0,
+                "next_allowed_at": next_day,
+            }
+
+        return {
+            "allowed": True,
+            "reason": "ok",
+            "last_fetched_at": last_fetched_str,
+            "fetches_today": fetches_today,
+            "cooldown_minutes": cooldown_minutes,
+            "daily_limit": daily_limit,
+            "cooldown_remaining_minutes": 0.0,
+            "next_allowed_at": None,
+        }
 
     def get_analytics_with_deltas(
         self,

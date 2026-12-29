@@ -16,7 +16,11 @@
 - **19 FastMCP Tools Across 4 Platforms**: Unified stdio MCP server covering **Bilibili**, **Douyin**, **Xiaohongshu**, and **WeChat Channels** for release prep, multi-platform upload, analytics sync, comment management, QC checks, and ledger updates.
 - **Review-First Safety Gate**: Every publish tool defaults to `mode="review"`, `upload_cover=False`, and `strategy="concurrent"` — pausing before the final Publish button with screenshots. Final publishing is blocked unless **both** `mode="publish"` and `confirm_publish=True` are passed explicitly.
 - **Native CDP Large-Video Upload (`>50 MB`)**: Uses Chrome DevTools Protocol `DOM.setFileInputFiles` directly on file inputs to bypass Playwright CDP's 50 MB payload cap, uploading hundreds of MB to multi-GB videos across 4 tabs concurrently with per-account `asyncio.Lock` isolation.
-- **Zero Anti-Bot / Captcha Bypass**: Detects login walls, QR screens, and captcha challenges, returning `auth_required` / `captcha_required` with a screenshot so a human completes verification in the visible browser.
+- **Zero Anti-Bot / Captcha Bypass & Account-Safety Guardrails**:
+  - Detects login walls, QR screens, and captcha challenges, returning `auth_required` / `captcha_required` with a screenshot so a human completes verification in the visible browser.
+  - **Xiaohongshu Creator-Center-Only Scope**: Strictly forbids `www.xiaohongshu.com/explore/` navigation and disables automated commenting/replying (`post_comment` / `reply_comment` return `disabled_for_safety` with zero browser calls).
+  - **Analytics Cooldown & Cache-First Guard**: `fetch_creator_analytics` enforces a `60`-minute cooldown and `1/day` default cap via SQLite (`analytics_fetch_log`), serving cached snapshots (`source="sqlite_cache"`) without opening a browser unless `force_refresh=True` is explicitly passed.
+  - **Xiaohongshu `>= 12h` Publish Interval Warning**: Emits a `publish_interval` warning when the last non-`dry_run` Xiaohongshu upload/review occurred within 12 hours (`xhs_min_publish_interval_hours=12.0`).
 - **Built-in Platform Rule Validation**:
   - **Bilibili**: `<= 80`-char title, `<= 10` tags, partition mapping, chapter timestamps, HTTP Cookie API with Playwright DOM fallback.
   - **Douyin**: `<= 30`-char title, `<= 5` `#topic ` tags (enforced trailing space), progress-bar chapters, `mention-wrapper`-safe overlay cleanup.
@@ -109,6 +113,8 @@ safety_model:
   default_mode: review (pauses before final Publish button with screenshot)
   publish_gate: requires explicit mode="publish" AND confirm_publish=true
   anti_bot_policy: zero bypass; returns auth_required / captcha_required for human action
+  xhs_account_safety: creator.xiaohongshu.com only; no /explore/ nav; commenting disabled_for_safety; >=12h interval warning
+  analytics_rate_guard: 60m cooldown + 1/day limit + SQLite cache-first (override with force_refresh=true)
   state_isolation: profiles/, data/creator.db, config.yaml are gitignored
 best_for:
   - automating video publishing workflows across Chinese creator studios

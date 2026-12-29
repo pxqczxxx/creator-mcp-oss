@@ -68,6 +68,9 @@ class AppConfig(BaseModel):
     browser_channel: str = "msedge" if os.name == "nt" else "chromium"
     default_timeout_ms: int = 30_000
     upload_timeout_ms: int = 600_000
+    analytics_cooldown_minutes: int = 60
+    analytics_daily_limit: int = 1
+    xhs_min_publish_interval_hours: float = 12.0
 
     accounts: dict[str, AccountProfile] = Field(default_factory=_default_accounts)
 

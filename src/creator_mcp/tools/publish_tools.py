@@ -46,6 +46,37 @@ def _dedupe_issues(issues: list[ValidationIssue]) -> list[ValidationIssue]:
     return unique
 
 
+def _check_xhs_publish_interval(
+    payload: PublishPayload,
+    *,
+    storage: CreatorStorage,
+    config: AppConfig,
+) -> list[ValidationIssue]:
+    """Warn if a Xiaohongshu upload/review occurs within xhs_min_publish_interval_hours (default 12h)."""
+    if payload.platform != "xiaohongshu" or config.xhs_min_publish_interval_hours <= 0:
+        return []
+    last_pub = storage.get_last_publish_time("xiaohongshu", payload.account)
+    if last_pub is None:
+        return []
+    hours_ago = float(last_pub["hours_ago"])
+    min_hours = float(config.xhs_min_publish_interval_hours)
+    if hours_ago < min_hours:
+        remaining = round(max(0.0, min_hours - hours_ago), 1)
+        prev_label = last_pub.get("title") or last_pub.get("episode_id") or "上次作品"
+        return [
+            ValidationIssue(
+                level="warning",
+                field="publish_interval",
+                message=(
+                    f"小红书账号防风控提醒：距上次小红书发片/填表（{last_pub['created_at']}，「{prev_label}」）"
+                    f"仅过去 {hours_ago:.1f} 小时，低于建议最小间隔 {min_hours:g} 小时（还需约 {remaining} 小时）。"
+                    "请避免 12 小时内连续发片或同日 A/B 连发，以保护账号权重并避免流量互搏。"
+                ),
+            )
+        ]
+    return []
+
+
 def _build_payload(
     *,
     platform: PlatformName,
@@ -117,6 +148,8 @@ async def _dispatch_single_publish(
     storage: CreatorStorage,
     dry_run: bool = False,
 ) -> PublishResult:
+    interval_warnings = _check_xhs_publish_interval(payload, storage=storage, config=config)
+
     # Router-level safety gate: never allow mode="publish" without explicit confirm_publish=True.
     safety_issues = enforce_publish_safety(payload)
     if safety_issues:
@@ -125,7 +158,7 @@ async def _dispatch_single_publish(
             account=payload.account,
             status="error",
             message=safety_issues[0].message,
-            validation_issues=safety_issues,
+            validation_issues=_dedupe_issues(safety_issues + interval_warnings),
             dry_run=dry_run,
         )
         storage.log_publish(payload, blocked)
@@ -142,6 +175,15 @@ async def _dispatch_single_publish(
             status="error",
             message=f"{payload.platform} 发布执行异常: {exc}",
             dry_run=dry_run,
+        )
+
+    if interval_warnings:
+        result = result.model_copy(
+            update={
+                "validation_issues": _dedupe_issues(
+                    list(result.validation_issues) + interval_warnings
+                )
+            }
         )
 
     storage.log_publish(payload, result)
@@ -338,7 +380,10 @@ def register_publish_tools(
             extra=extra,
         )
         adapter = get_adapter(platform, browser, config)
-        issues = _dedupe_issues(enforce_publish_safety(payload) + adapter.validate_payload(payload))
+        interval_warnings = _check_xhs_publish_interval(payload, storage=storage, config=config)
+        issues = _dedupe_issues(
+            enforce_publish_safety(payload) + adapter.validate_payload(payload) + interval_warnings
+        )
         errors = [i.model_dump() for i in issues if i.level == "error"]
         warnings = [i.model_dump() for i in issues if i.level == "warning"]
         return {

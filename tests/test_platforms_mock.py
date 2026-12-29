@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ast
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +17,7 @@ from creator_mcp.models import (
     AnalyticsRecord,
     ChapterItem,
     PublishPayload,
+    PublishResult,
 )
 from creator_mcp.platforms import get_adapter
 from creator_mcp.platforms.bilibili import BilibiliAdapter, av2bv
@@ -22,6 +25,8 @@ from creator_mcp.platforms.douyin import DouyinAdapter
 from creator_mcp.platforms.wechat_channels import WeChatChannelsAdapter, parse_analytics_item
 from creator_mcp.platforms.xiaohongshu import XiaohongshuAdapter
 from creator_mcp.storage import CreatorStorage
+from creator_mcp.tools.analytics_tools import fetch_creator_analytics_impl
+from creator_mcp.tools.publish_tools import _check_xhs_publish_interval, _dispatch_single_publish
 from tests.conftest import MockBrowserManager, MockPage, MockResponse
 
 
@@ -920,7 +925,7 @@ async def test_douyin_xhs_wechat_comments_list_post_pin_reply(test_config: AppCo
     dy_rep = await dy_adapter.reply_comment("745001", "dy_c1", "加油冲高分！")
     assert dy_rep["ok"] is True
 
-    # Xiaohongshu comments
+    # Xiaohongshu comments: list_comments reads creator.xiaohongshu.com only; post/reply disabled_for_safety
     xhs_xhr = MockResponse(
         url="https://creator.xiaohongshu.com/api/galaxy/creator/comment/list",
         body={
@@ -932,13 +937,15 @@ async def test_douyin_xhs_wechat_comments_list_post_pin_reply(test_config: AppCo
         },
     )
     xhs_page = MockPage(url="https://creator.xiaohongshu.com/creator/comment", xhr_by_url={"creator/comment": [xhs_xhr]})
-    xhs_adapter = XiaohongshuAdapter(MockBrowserManager(test_config, page=xhs_page), test_config)
+    xhs_bm = MockBrowserManager(test_config, page=xhs_page)
+    xhs_adapter = XiaohongshuAdapter(xhs_bm, test_config)
     xhs_cmts = await xhs_adapter.list_comments("note123")
     assert len(xhs_cmts) == 1 and xhs_cmts[0].comment_id == "xhs_c1"
+    assert not any("explore" in u or "www.xiaohongshu.com" in u for u in xhs_page.gotos)
     xhs_post = await xhs_adapter.post_comment("note123", "有用的扣 1", pin=True)
-    assert xhs_post["ok"] is True and xhs_post["pinned"] is True
+    assert xhs_post["ok"] is False and xhs_post["status"] == "disabled_for_safety"
     xhs_rep = await xhs_adapter.reply_comment("note123", "xhs_c1", "谢谢点赞！")
-    assert xhs_rep["ok"] is True
+    assert xhs_rep["ok"] is False and xhs_rep["status"] == "disabled_for_safety"
 
     # WeChat Channels comments
     wx_xhr = MockResponse(
@@ -1021,3 +1028,234 @@ def test_creator_storage_snapshots_deltas_and_markdown(
     assert "## 三、较上次采集增量变化（Delta）" in md
     assert "+1,500" in md
     assert "Python异步并发实战" in md
+
+
+# ---------------------------------------------------------------------------
+# 7. Account-Safety Tightening Regression Tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_xiaohongshu_account_safety_zero_explore_and_disabled_commenting(
+    test_config: AppConfig,
+) -> None:
+    """Verify XHS post_comment/reply_comment make ZERO browser calls and xiaohongshu.py never navigates to /explore/."""
+
+    class _BoomBrowserManager(MockBrowserManager):
+        async def get_or_open_page(self, *args: Any, **kwargs: Any) -> MockPage:  # type: ignore[override]
+            raise AssertionError("Browser MUST NOT be accessed by disabled XHS commenting methods!")
+
+    boom_adapter = XiaohongshuAdapter(_BoomBrowserManager(test_config), test_config)
+
+    post_res = await boom_adapter.post_comment("67a1b2c3d4e5f6a7b8c9d0e1", "有用的扣 1", pin=True)
+    assert post_res["ok"] is False
+    assert post_res["status"] == "disabled_for_safety"
+    assert post_res["platform"] == "xiaohongshu"
+
+    reply_res = await boom_adapter.reply_comment("67a1b2c3d4e5f6a7b8c9d0e1", "cmt_1", "感谢支持")
+    assert reply_res["ok"] is False
+    assert reply_res["status"] == "disabled_for_safety"
+    assert reply_res["platform"] == "xiaohongshu"
+
+    empty_page = MockPage(url="https://creator.xiaohongshu.com/creator/comment")
+    list_adapter = XiaohongshuAdapter(MockBrowserManager(test_config, page=empty_page), test_config)
+    comments = await list_adapter.list_comments("67a1b2c3d4e5f6a7b8c9d0e1")
+    assert comments == []
+    assert empty_page.gotos == ["https://creator.xiaohongshu.com/creator/comment"]
+    assert not any("explore" in u or "www.xiaohongshu.com" in u for u in empty_page.gotos)
+
+    # Portable static AST audit: ZERO goto / get_or_open_page calls referencing explore or www.xiaohongshu.com
+    xhs_src_path = Path(__file__).resolve().parents[1] / "src" / "creator_mcp" / "platforms" / "xiaohongshu.py"
+    tree = ast.parse(xhs_src_path.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr in {"goto", "get_or_open_page"}:
+                call_src = ast.unparse(node).lower()
+                assert "explore" not in call_src, f"Forbidden /explore/ navigation call: {call_src}"
+                assert "www.xiaohongshu.com" not in call_src, f"Forbidden www.xiaohongshu.com navigation: {call_src}"
+
+
+@pytest.mark.asyncio
+async def test_analytics_cooldown_daily_limit_sqlite_cache_and_force_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+    test_config: AppConfig,
+    test_storage: CreatorStorage,
+) -> None:
+    """Verify 1h cooldown, 1/day daily limit, SQLite cache-first (0 adapter calls), force_refresh, and legacy snapshots."""
+    assert test_config.analytics_cooldown_minutes == 60
+    assert test_config.analytics_daily_limit == 1
+    assert test_config.xhs_min_publish_interval_hours == 12.0
+
+    live_calls: list[str] = []
+
+    class _FakeAdapter:
+        def __init__(self, plat: str) -> None:
+            self.platform = plat
+
+        async def fetch_analytics(self, account: str = "main", limit: int = 30) -> list[AnalyticsRecord]:
+            _ = limit
+            live_calls.append(self.platform)
+            return [
+                AnalyticsRecord(
+                    platform=self.platform,  # type: ignore[arg-type]
+                    account=account,
+                    video_id=f"{self.platform}_v1",
+                    title="Python异步并发实战",
+                    plays=1000 + len(live_calls) * 100,
+                    likes=50,
+                )
+            ]
+
+    monkeypatch.setattr(
+        "creator_mcp.tools.analytics_tools.get_adapter",
+        lambda platform, _bm, _cfg: _FakeAdapter(platform),
+    )
+    bm = MockBrowserManager(test_config)
+
+    r1 = await fetch_creator_analytics_impl(
+        config=test_config,
+        storage=test_storage,
+        browser=bm,  # type: ignore[arg-type]
+        account="main",
+        platforms=["xiaohongshu"],
+    )
+    assert live_calls == ["xiaohongshu"]
+    assert r1["live_fetched_platforms"] == ["xiaohongshu"]
+    assert r1["from_cache_platforms"] == []
+    assert r1["fetch_status_by_platform"]["xiaohongshu"]["source"] == "live"
+    assert r1["total_records"] == 1
+
+    r2 = await fetch_creator_analytics_impl(
+        config=test_config,
+        storage=test_storage,
+        browser=bm,  # type: ignore[arg-type]
+        account="main",
+        platforms=["xiaohongshu"],
+    )
+    assert live_calls == ["xiaohongshu"]
+    assert r2["from_cache_platforms"] == ["xiaohongshu"]
+    assert r2["live_fetched_platforms"] == []
+    assert r2["fetch_status_by_platform"]["xiaohongshu"]["source"] == "sqlite_cache"
+    assert r2["fetch_status_by_platform"]["xiaohongshu"]["from_cache"] is True
+    assert r2["fetch_status_by_platform"]["xiaohongshu"]["reason"] == "cooldown_active"
+    assert r2["total_records"] == 1
+    assert r2["records_by_platform"]["xiaohongshu"][0]["video_id"] == "xiaohongshu_v1"
+
+    two_hours_earlier = datetime.now().replace(hour=10, minute=0, second=0, microsecond=0)
+    later_same_day = two_hours_earlier + timedelta(hours=2)
+    test_storage.record_analytics_fetch("douyin", "main", 3, fetched_at=two_hours_earlier)
+    guard_daily = test_storage.get_analytics_fetch_guard(
+        "douyin",
+        "main",
+        cooldown_minutes=60,
+        daily_limit=1,
+        now=later_same_day,
+    )
+    assert guard_daily["allowed"] is False
+    assert guard_daily["reason"] == "daily_limit_reached"
+    assert guard_daily["fetches_today"] == 1
+
+    r3 = await fetch_creator_analytics_impl(
+        config=test_config,
+        storage=test_storage,
+        browser=bm,  # type: ignore[arg-type]
+        account="main",
+        platforms=["xiaohongshu"],
+        cooldown_minutes=0,
+        daily_limit=1,
+    )
+    assert live_calls == ["xiaohongshu"]
+    assert r3["from_cache_platforms"] == ["xiaohongshu"]
+    assert r3["fetch_status_by_platform"]["xiaohongshu"]["reason"] == "daily_limit_reached"
+
+    r4 = await fetch_creator_analytics_impl(
+        config=test_config,
+        storage=test_storage,
+        browser=bm,  # type: ignore[arg-type]
+        account="main",
+        platforms=["xiaohongshu"],
+        force_refresh=True,
+    )
+    assert live_calls == ["xiaohongshu", "xiaohongshu"]
+    assert r4["live_fetched_platforms"] == ["xiaohongshu"]
+    assert r4["fetch_status_by_platform"]["xiaohongshu"]["source"] == "live"
+    assert r4["fetch_status_by_platform"]["xiaohongshu"]["forced"] is True
+
+    legacy_time = datetime.now().replace(hour=9, minute=0, second=0, microsecond=0)
+    test_storage.save_analytics_snapshots(
+        [
+            AnalyticsRecord(
+                platform="bilibili",
+                account="main",
+                video_id="BV1legacy1234",
+                title="历史快照测试",
+                plays=500,
+                fetched_at=legacy_time.strftime("%Y-%m-%d %H:%M:%S"),
+            )
+        ]
+    )
+    g_legacy_cd = test_storage.get_analytics_fetch_guard(
+        "bilibili", "main", cooldown_minutes=60, daily_limit=1, now=legacy_time + timedelta(minutes=20)
+    )
+    assert g_legacy_cd["allowed"] is False and g_legacy_cd["reason"] == "cooldown_active"
+    g_legacy_daily = test_storage.get_analytics_fetch_guard(
+        "bilibili", "main", cooldown_minutes=60, daily_limit=1, now=legacy_time + timedelta(hours=3)
+    )
+    assert g_legacy_daily["allowed"] is False and g_legacy_daily["reason"] == "daily_limit_reached"
+    g_next_day = test_storage.get_analytics_fetch_guard(
+        "bilibili", "main", cooldown_minutes=60, daily_limit=1, now=legacy_time + timedelta(days=1)
+    )
+    assert g_next_day["allowed"] is True and g_next_day["reason"] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_xiaohongshu_12h_publish_interval_warning(
+    test_config: AppConfig,
+    test_storage: CreatorStorage,
+    sample_media_files: dict[str, str],
+) -> None:
+    """Verify <12h consecutive Xiaohongshu publish emits publish_interval warning (ignoring dry_run)."""
+    xhs_payload = _make_payload("xiaohongshu", sample_media_files)
+
+    assert _check_xhs_publish_interval(xhs_payload, storage=test_storage, config=test_config) == []
+
+    test_storage.log_publish(
+        xhs_payload,
+        PublishResult(
+            platform="xiaohongshu",
+            account="main",
+            status="ready_for_review",
+            message="dry run only",
+            dry_run=True,
+        ),
+    )
+    assert _check_xhs_publish_interval(xhs_payload, storage=test_storage, config=test_config) == []
+
+    test_storage.log_publish(
+        xhs_payload,
+        PublishResult(
+            platform="xiaohongshu",
+            account="main",
+            status="ready_for_review",
+            message="real review fill",
+            dry_run=False,
+        ),
+    )
+    warnings = _check_xhs_publish_interval(xhs_payload, storage=test_storage, config=test_config)
+    assert len(warnings) == 1
+    assert warnings[0].level == "warning"
+    assert warnings[0].field == "publish_interval"
+    assert "12" in warnings[0].message
+
+    bm = MockBrowserManager(test_config)
+    dispatched = await _dispatch_single_publish(
+        xhs_payload,
+        browser=bm,  # type: ignore[arg-type]
+        config=test_config,
+        storage=test_storage,
+        dry_run=True,
+    )
+    assert any(i.level == "warning" and i.field == "publish_interval" for i in dispatched.validation_issues)
+
+    bili_payload = _make_payload("bilibili", sample_media_files)
+    assert _check_xhs_publish_interval(bili_payload, storage=test_storage, config=test_config) == []
